@@ -362,6 +362,7 @@ button.primary:active{box-shadow:0 1px #850e23}
 @media(orientation:portrait){.mast{top:auto}.edition{font-size:min(2.4vw,1.5vh);margin-bottom:1.25em}}
 @media(max-height:500px) and (orientation:landscape){.edition{margin-bottom:.8em}}
 
+#intro{cursor:pointer}
 #privacy-link{min-height:44px;padding:0 .9em;font-size:.88em;opacity:.9;text-decoration:underline;text-underline-offset:.2em}
 #privacy{width:min(92vw,600px)}
 #privacy h2{font-size:clamp(26px,4vmin,34px)}
@@ -1811,6 +1812,12 @@ function buildReachable(sc){
     var nb=navAdj[id]; if(!nb) continue;
     for(var j=0;j<nb.length;j++){ var nid=nb[j]; if(!seen[nid]){ seen[nid]=1; stack.push(nid); } }
   }
+  // Drop enclosed corners, so a letter never lands where nobody can get to it.
+  for(let i=0;i<reachG.length;i++){
+    const x=gMinX+(i%gCols+.5)*CELL,z=gMinZ+(Math.floor(i/gCols)+.5)*CELL;
+    if(reachG[i]&&!bugReaches(x,gFloorY[i],z))reachG[i]=0;
+    if(reachU[i]&&!bugReaches(x,gFloorYUp[i],z))reachU[i]=0;
+  }
 }
 // Fixed furniture and trees never change. Cache the allowed spawn positions
 // rather than testing every desk on each replacement of an eaten letter.
@@ -3014,7 +3021,17 @@ for(let i=0;i<92;i++){
   const x=range(-19.9,-2.8);
   rosette(x,x< -12?1:0,-20.4-(x+2)*.126,range(.52,1.32));
 }
+// A lamp must have a ceiling above both ends. Otherwise it sticks out of the facade.
+const lampRay=new T.Raycaster(v3(),v3(0,1,0),0,.5);
+const lampCeilings=Object.keys(layerMeshes).filter(n=>n!=='clip_collider'&&layerMeshes[n]).map(n=>layerMeshes[n]);
+function insideBuilding(x,y,z,len){
+  return [-1,1].every(side=>{
+    lampRay.ray.origin.set(x,y-.02,z+side*(len/2-.05));
+    return lampRay.intersectObjects(lampCeilings,true).length>0;
+  });
+}
 function ceilingLight(x,y,z,len){
+  if(!insideBuilding(x,y,z,len))return;
   bars.add(0x30332b,x,y-.055,z,.19,.09,len);
   strips.add(0xfff3d9,x,y-.105,z,.13,.025,len-.06);
 }
@@ -3385,6 +3402,7 @@ function spawnEnemies(n){
                            : {w:{x:player.pos.x+8, z:player.pos.z, y:pFloorY}};
     rb.root.position.set(cell.w.x, cell.w.y, cell.w.z);
     rb.floorY = cell.w.y;
+    placeBug(rb);
     enemies.push(rb);
   }
 }
@@ -3556,6 +3574,172 @@ function updateLeaves(dt){
   }
 }
 
+/* ---- Reblaus navigation ----
+   Quarter-metre grid that respects the width and height of the body. Every solid
+   surface counts, including parapets, table tops, stairs and open doors.
+   Both seasons use the same code. */
+const BUG_CELL=.25,BUG_R=.24,BUG_LOW=.35,BUG_HIGH=.85;
+const bugDirs=[[1,0],[-1,0],[0,1],[0,-1],[1,1],[1,-1],[-1,1],[-1,-1]];
+let bugNav=null;
+function buildBugNav(){
+  const cols=Math.floor((ASSETS.sceneMax[0]-gMinX)/BUG_CELL),rows=Math.floor((ASSETS.sceneMax[2]-gMinZ)/BUG_CELL);
+  const size=cols*rows*2,ys=new Float32Array(size).fill(NaN),bins=new Map();
+  const extra=['stairs_concrete','doors_glass','ladder'].map(n=>layerMeshes[n]).filter(m=>m&&!solidColliders.includes(m));
+  for(const m of [...solidColliders,...extra]){
+    const g=m.geometry,index=g.index,position=g.attributes.position;
+    const point=i=>v3().fromBufferAttribute(position,index?index.getX(i):i).applyMatrix4(m.matrixWorld);
+    for(let i=0;i<(index?index.count:position.count);i+=3){
+      const tri=new T.Triangle(point(i),point(i+1),point(i+2)),{a,b,c}=tri;
+      const t={tri,x0:Math.min(a.x,b.x,c.x),x1:Math.max(a.x,b.x,c.x),y0:Math.min(a.y,b.y,c.y),y1:Math.max(a.y,b.y,c.y),z0:Math.min(a.z,b.z,c.z),z1:Math.max(a.z,b.z,c.z)};
+      for(let x=Math.floor(t.x0);x<=t.x1;x++)for(let z=Math.floor(t.z0);z<=t.z1;z++){
+        const key=x*1024+z;
+        if(!bins.has(key))bins.set(key,[]);
+        bins.get(key).push(t);
+      }
+    }
+  }
+  const box=new T.Box3();
+  // Is there room for the body at this spot?
+  function bodyClear(x,y,z){
+    box.min.set(x-BUG_R,y+BUG_LOW,z-BUG_R);box.max.set(x+BUG_R,y+BUG_HIGH,z+BUG_R);
+    for(let bx=Math.floor(box.min.x);bx<=Math.floor(box.max.x);bx++)for(let bz=Math.floor(box.min.z);bz<=Math.floor(box.max.z);bz++){
+      for(const t of bins.get(bx*1024+bz)||[]){
+        if(t.y1<box.min.y||t.y0>box.max.y||t.x1<box.min.x||t.x0>box.max.x||t.z1<box.min.z||t.z0>box.max.z)continue;
+        if(box.intersectsTriangle(t.tri))return false;
+      }
+    }
+    return true;
+  }
+  const cx=i=>gMinX+((i>>1)%cols+.5)*BUG_CELL,cz=i=>gMinZ+(Math.floor((i>>1)/cols)+.5)*BUG_CELL;
+  for(let k=0;k<cols*rows;k++){
+    const x=cx(k*2),z=cz(k*2);let lo=-Infinity,hi=-Infinity;
+    floorRay.origin.set(x,ASSETS.sceneMax[1]+2,z);floorRay.direction.set(0,-1,0);
+    for(const t of floorBins.get(Math.floor(x)*1024+Math.floor(z))||[]){
+      if(!t.top||!floorRay.intersectTriangle(t.a,t.b,t.c,true,floorHit))continue;
+      const y=floorHit.y;
+      if(y<1.2)lo=Math.max(lo,y);else if(y<4.8)hi=Math.max(hi,y);
+    }
+    if(lo>-Infinity&&bodyClear(x,lo,z))ys[k*2]=lo;
+    if(hi>-Infinity&&bodyClear(x,hi,z))ys[k*2+1]=hi;
+  }
+  // Neighbours: straight first, then diagonals only where both corners are free.
+  const next=new Int32Array(size*8).fill(-1);
+  function step(i,dc,dr){
+    const k=i>>1,c=k%cols+dc,r=Math.floor(k/cols)+dr;
+    if(c<0||r<0||c>=cols||r>=rows)return -1;
+    let best=-1,gap=STEP_UP+.001;
+    for(let L=0;L<2;L++){
+      const j=(r*cols+c)*2+L,d=Math.abs(ys[j]-ys[i]);
+      if(d<gap){gap=d;best=j}
+    }
+    if(best<0)return -1;
+    const y=Math.max(ys[i],ys[best]);
+    if(gap>.08&&!(bodyClear(cx(i),y,cz(i))&&bodyClear(cx(best),y,cz(best))))return -1;
+    return best;
+  }
+  for(let i=0;i<size;i++)if(ys[i]===ys[i])for(let d=0;d<4;d++)next[i*8+d]=step(i,...bugDirs[d]);
+  for(let i=0;i<size;i++)if(ys[i]===ys[i])for(let d=4;d<8;d++){
+    const a=d<6?0:1,b=d%2?3:2,p=next[i*8+a],q=next[i*8+b];
+    if(p<0||q<0)continue;
+    const j=next[p*8+b];
+    if(j>=0&&j===next[q*8+a])next[i*8+d]=j;
+  }
+  // Only the largest connected area is used, so a Reblaus can never be locked in.
+  const area=new Int32Array(size);let main=0,most=0,areas=0;
+  for(let s=0;s<size;s++){
+    if(ys[s]!==ys[s]||area[s])continue;
+    const stack=[s];let n=0;area[s]=++areas;
+    while(stack.length){const i=stack.pop();n++;for(let d=0;d<4;d++){const j=next[i*8+d];if(j>=0&&!area[j]){area[j]=areas;stack.push(j)}}}
+    if(n>most){most=n;main=areas}
+  }
+  bugNav={cols,rows,size,ys,next,area,main,x:cx,z:cz,came:new Int32Array(size),cost:new Float32Array(size)};
+}
+function bugNode(x,z,y){
+  const n=bugNav,c0=Math.floor((x-gMinX)/BUG_CELL),r0=Math.floor((z-gMinZ)/BUG_CELL);
+  let best=-1,score=Infinity;
+  for(let rad=0;rad<n.cols;rad++){
+    if((rad-1)*BUG_CELL>score)break;
+    for(let r=r0-rad;r<=r0+rad;r++)for(let c=c0-rad;c<=c0+rad;c+=Math.abs(r-r0)===rad||!rad?1:2*rad){
+      if(c<0||r<0||c>=n.cols||r>=n.rows)continue;
+      for(let L=0;L<2;L++){
+        const i=(r*n.cols+c)*2+L;
+        if(n.area[i]!==n.main)continue;
+        const s=Math.hypot(n.x(i)-x,n.z(i)-z)+3*Math.max(0,Math.abs(n.ys[i]-y)-.3);
+        if(s<score){score=s;best=i}
+      }
+    }
+  }
+  return best;
+}
+// A* with a heap. A diagonal costs as much as two straight steps, exactly like
+// the former grid, so the chase keeps its pace.
+function bugPath(from,to){
+  if(from<0||to<0)return null;
+  const n=bugNav,{came,cost,next,ys}=n,goalC=(to>>1)%n.cols,goalR=Math.floor((to>>1)/n.cols);
+  came.fill(-1);cost.fill(Infinity);
+  const heap=[],keys=[];
+  const guess=i=>.99*(Math.abs((i>>1)%n.cols-goalC)+Math.abs(Math.floor((i>>1)/n.cols)-goalR));
+  function push(i,k){
+    let p=heap.length;heap.push(i);keys.push(k);
+    while(p){const q=p-1>>1;if(keys[q]<=k)break;heap[p]=heap[q];keys[p]=keys[q];p=q}
+    heap[p]=i;keys[p]=k;
+  }
+  function pop(){
+    const top=heap[0],i=heap.pop(),k=keys.pop(),len=heap.length;
+    if(len){let p=0;for(;;){let q=2*p+1;if(q>=len)break;if(q+1<len&&keys[q+1]<keys[q])q++;if(keys[q]>=k)break;heap[p]=heap[q];keys[p]=keys[q];p=q}heap[p]=i;keys[p]=k}
+    return top;
+  }
+  cost[from]=0;push(from,guess(from));
+  while(heap.length){
+    const k=keys[0],i=pop();
+    if(i===to){const path=[];for(let j=to;j>=0;j=came[j])path.push(j);return path.reverse()}
+    if(k>cost[i]+guess(i)+.001)continue;
+    for(let d=0;d<8;d++){
+      const j=next[i*8+d];if(j<0)continue;
+      const g=cost[i]+(d<4?1:1.98)+Math.abs(ys[j]-ys[i]);
+      if(g<cost[j]-1e-4){cost[j]=g;came[j]=i;push(j,g+guess(j))}
+    }
+  }
+  return null;
+}
+// Is there tested ground within biting distance?
+function bugReaches(x,y,z){
+  const i=bugNode(x,z,y);
+  return i>=0&&Math.abs(bugNav.ys[i]-y)<1.5&&Math.hypot(bugNav.x(i)-x,bugNav.z(i)-z)<.8;
+}
+// Letters behind an obstacle are left alone instead of being stared at forever.
+function bugCanEat(letter){
+  const p=letter.group.position;
+  if(letter.bugX!==p.x||letter.bugZ!==p.z){
+    letter.bugX=p.x;letter.bugZ=p.z;letter.bugOk=bugReaches(p.x,p.y,p.z);
+  }
+  return letter.bugOk;
+}
+function placeBug(e){
+  e.node=bugNode(e.root.position.x,e.root.position.z,e.root.position.y);
+  if(e.node<0)return;
+  e.floorY=bugNav.ys[e.node];
+  e.root.position.set(bugNav.x(e.node),e.floorY,bugNav.z(e.node));
+}
+// Always finish the current segment first. This way the body stays on tested
+// ground, even when the target changes halfway.
+function crawl(e,dt,speed){
+  let moving=false,left=dt;
+  while(left>1e-6&&e.node>=0){
+    const p=e.root.position,dx=bugNav.x(e.node)-p.x,dz=bugNav.z(e.node)-p.z,d=Math.hypot(dx,dz);
+    if(d<1e-4){
+      if(!e.path||e.pathI>=e.path.length)break;
+      e.node=e.path[e.pathI++];continue;
+    }
+    const ux=dx/d,uz=dz/d,pace=speed/(Math.abs(ux)+Math.abs(uz)),go=Math.min(d,pace*left);
+    p.x+=ux*go;p.z+=uz*go;left-=go/pace;
+    e.floorY=bugNav.ys[e.node];
+    e.yaw+=angDelta(e.yaw,Math.atan2(ux,uz))*Math.min(1,go/pace*8);
+    moving=true;
+  }
+  return moving;
+}
+
 var STEP_AMP=0.35, STEP_SPEED=3.4, EAT_TIME=4.0;
 function updateEnemies(dt, t){
   // uncollected, not-currently-being-eaten world letters
@@ -3615,30 +3799,14 @@ function updateEnemies(dt, t){
       // target whichever is closer: the player, or the nearest uncollected letter
       var tx2=player.pos.x, tz2=player.pos.z, ty2=player.pos.y-EYE;
       var bestd=Math.hypot(player.pos.x-e.root.position.x, player.pos.z-e.root.position.z);
-      for(var bi=0; bi<act.length; bi++){ var Lb=act[bi];
+      for(var bi=0; bi<act.length; bi++){ var Lb=act[bi]; if(!bugCanEat(Lb)) continue;
         var dd=Math.hypot(Lb.group.position.x-e.root.position.x, Lb.group.position.z-e.root.position.z);
         if(dd<bestd){ bestd=dd; tx2=Lb.group.position.x; tz2=Lb.group.position.z; ty2=Lb.group.position.y; } }
-      var enode = nearestNode(e.root.position.x, e.root.position.z, e.floorY);
-      e.path = astar2(enode, nearestNode(tx2, tz2, ty2)); e.pathI = 1;
+      e.path = bugPath(e.node, bugNode(tx2, tz2, ty2)); e.pathI = 1;
     }
-    var moving=false;
-    if(e.path && e.pathI < e.path.length){
-      var node = e.path[e.pathI];
-      var dx = node.x - e.root.position.x, dz = node.z - e.root.position.z;
-      var d = Math.hypot(dx,dz);
-      if(d < 0.22){ e.pathI++; }
-      else{
-        var spd = REBLAUS_SPD * (e.spdMul||1);   // base 4.0, scaled down for later-joining bugs
-        if(e.slowT>0) spd *= LEAF_SLOW_MUL;    // tangled in tossed leaves
-        var ux=dx/d, uz=dz/d;
-        e.root.position.x += ux*spd*dt;
-        e.root.position.z += uz*spd*dt;
-        e.floorY = node.y;
-        var wantYaw = Math.atan2(ux, uz);
-        e.yaw += angDelta(e.yaw, wantYaw) * Math.min(1, dt*8);
-        moving=true;
-      }
-    }
+    var spd = REBLAUS_SPD * (e.spdMul||1);   // base 4.0, scaled down for later-joining bugs
+    if(e.slowT>0) spd *= LEAF_SLOW_MUL;    // tangled in tossed leaves
+    var moving=crawl(e,dt,spd);
     e.root.position.y += (e.floorY - e.root.position.y) * Math.min(1, dt*7);  // smooth climb up stairs
     e.root.rotation.y = e.yaw;
     // leg gait
@@ -3973,7 +4141,7 @@ listen(document,'mousemove',e=>{
 // The menu starts the prologue. Retries and level changes still call
 // startLevel directly. No enemies, clocks or game input run during reading.
 const intro=$('intro'),introNext=$('intro-next'),introAlt=$('intro-alt');
-let introTimer,introChange,veilTimer;
+let introTimer,introChange,veilTimer,introOpened=0;
 function clearIntro(){
   clearTimeout(introTimer);
   clearTimeout(introChange);
@@ -3987,6 +4155,7 @@ function beginIntro(){
   state='intro';clearKeys();sfx('ui');
   $('menu').hidden=$('tools').hidden=true;
   intro.hidden=false;
+  introOpened=performance.now();
   showPage(1);
 }
 function showPage(n){
@@ -4024,6 +4193,12 @@ function playAfterIntro(){
   startLevel();
   veilTimer=setTimeout(clearIntro,450);
 }
+// A click anywhere outside the buttons skips the intro. The short delay keeps
+// a double click on Play from skipping it by accident.
+intro.onclick=e=>{
+  if(e.target.closest('button')||performance.now()-introOpened<500)return;
+  playAfterIntro();
+};
 introNext.onclick=()=>{
   if(state!=='intro'||intro.classList.contains('changing'))return;
   if(intro.dataset.page==='1')changePage(2);
@@ -4209,6 +4384,7 @@ function boot(){
   buildGrid();
   buildPassability();
   buildNav();
+  buildBugNav();
   $('start').disabled=false;
   $('starttext').textContent=words.play;
   window.ready=true;
@@ -4959,6 +5135,12 @@ function buildReachable(sc){
     if(p.L) reachU[p.gid]=1; else reachG[p.gid]=1;
     var nb=navAdj[id]; if(!nb) continue;
     for(var j=0;j<nb.length;j++){ var nid=nb[j]; if(!seen[nid]){ seen[nid]=1; stack.push(nid); } }
+  }
+  // Drop enclosed corners, so a letter never lands where nobody can get to it.
+  for(let i=0;i<reachG.length;i++){
+    const x=gMinX+(i%gCols+.5)*CELL,z=gMinZ+(Math.floor(i/gCols)+.5)*CELL;
+    if(reachG[i]&&!bugReaches(x,gFloorY[i],z))reachG[i]=0;
+    if(reachU[i]&&!bugReaches(x,gFloorYUp[i],z))reachU[i]=0;
   }
 }
 // Fixed furniture and trees never change. Cache the allowed spawn positions
@@ -6867,7 +7049,17 @@ function gardenTree([x,y,z,scale],index){
   trunk.castShadow=trunk.receiveShadow=true;
 }
 gardenTrees.forEach(gardenTree);
+// A lamp must have a ceiling above both ends. Otherwise it sticks out of the facade.
+const lampRay=new T.Raycaster(v3(),v3(0,1,0),0,.5);
+const lampCeilings=Object.keys(layerMeshes).filter(n=>n!=='clip_collider'&&layerMeshes[n]).map(n=>layerMeshes[n]);
+function insideBuilding(x,y,z,len){
+  return [-1,1].every(side=>{
+    lampRay.ray.origin.set(x,y-.02,z+side*(len/2-.05));
+    return lampRay.intersectObjects(lampCeilings,true).length>0;
+  });
+}
 function ceilingLight(x,y,z,len){
+  if(!insideBuilding(x,y,z,len))return;
   bars.add(0x30332b,x,y-.055,z,.19,.09,len);
   strips.add(0xfff3d9,x,y-.105,z,.13,.025,len-.06);
 }
@@ -7227,6 +7419,7 @@ function spawnEnemies(n){
                            : {w:{x:player.pos.x+8, z:player.pos.z, y:pFloorY}};
     rb.root.position.set(cell.w.x, cell.w.y, cell.w.z);
     rb.floorY = cell.w.y;
+    placeBug(rb);
     enemies.push(rb);
   }
 }
@@ -7461,6 +7654,172 @@ function updateLeaves(dt){
   }
 }
 
+/* ---- Reblaus navigation ----
+   Quarter-metre grid that respects the width and height of the body. Every solid
+   surface counts, including parapets, table tops, stairs and open doors.
+   Both seasons use the same code. */
+const BUG_CELL=.25,BUG_R=.24,BUG_LOW=.35,BUG_HIGH=.85;
+const bugDirs=[[1,0],[-1,0],[0,1],[0,-1],[1,1],[1,-1],[-1,1],[-1,-1]];
+let bugNav=null;
+function buildBugNav(){
+  const cols=Math.floor((ASSETS.sceneMax[0]-gMinX)/BUG_CELL),rows=Math.floor((ASSETS.sceneMax[2]-gMinZ)/BUG_CELL);
+  const size=cols*rows*2,ys=new Float32Array(size).fill(NaN),bins=new Map();
+  const extra=['stairs_concrete','doors_glass','ladder'].map(n=>layerMeshes[n]).filter(m=>m&&!solidColliders.includes(m));
+  for(const m of [...solidColliders,...extra]){
+    const g=m.geometry,index=g.index,position=g.attributes.position;
+    const point=i=>v3().fromBufferAttribute(position,index?index.getX(i):i).applyMatrix4(m.matrixWorld);
+    for(let i=0;i<(index?index.count:position.count);i+=3){
+      const tri=new T.Triangle(point(i),point(i+1),point(i+2)),{a,b,c}=tri;
+      const t={tri,x0:Math.min(a.x,b.x,c.x),x1:Math.max(a.x,b.x,c.x),y0:Math.min(a.y,b.y,c.y),y1:Math.max(a.y,b.y,c.y),z0:Math.min(a.z,b.z,c.z),z1:Math.max(a.z,b.z,c.z)};
+      for(let x=Math.floor(t.x0);x<=t.x1;x++)for(let z=Math.floor(t.z0);z<=t.z1;z++){
+        const key=x*1024+z;
+        if(!bins.has(key))bins.set(key,[]);
+        bins.get(key).push(t);
+      }
+    }
+  }
+  const box=new T.Box3();
+  // Is there room for the body at this spot?
+  function bodyClear(x,y,z){
+    box.min.set(x-BUG_R,y+BUG_LOW,z-BUG_R);box.max.set(x+BUG_R,y+BUG_HIGH,z+BUG_R);
+    for(let bx=Math.floor(box.min.x);bx<=Math.floor(box.max.x);bx++)for(let bz=Math.floor(box.min.z);bz<=Math.floor(box.max.z);bz++){
+      for(const t of bins.get(bx*1024+bz)||[]){
+        if(t.y1<box.min.y||t.y0>box.max.y||t.x1<box.min.x||t.x0>box.max.x||t.z1<box.min.z||t.z0>box.max.z)continue;
+        if(box.intersectsTriangle(t.tri))return false;
+      }
+    }
+    return true;
+  }
+  const cx=i=>gMinX+((i>>1)%cols+.5)*BUG_CELL,cz=i=>gMinZ+(Math.floor((i>>1)/cols)+.5)*BUG_CELL;
+  for(let k=0;k<cols*rows;k++){
+    const x=cx(k*2),z=cz(k*2);let lo=-Infinity,hi=-Infinity;
+    floorRay.origin.set(x,ASSETS.sceneMax[1]+2,z);floorRay.direction.set(0,-1,0);
+    for(const t of floorBins.get(Math.floor(x)*1024+Math.floor(z))||[]){
+      if(!t.top||!floorRay.intersectTriangle(t.a,t.b,t.c,true,floorHit))continue;
+      const y=floorHit.y;
+      if(y<1.2)lo=Math.max(lo,y);else if(y<4.8)hi=Math.max(hi,y);
+    }
+    if(lo>-Infinity&&bodyClear(x,lo,z))ys[k*2]=lo;
+    if(hi>-Infinity&&bodyClear(x,hi,z))ys[k*2+1]=hi;
+  }
+  // Neighbours: straight first, then diagonals only where both corners are free.
+  const next=new Int32Array(size*8).fill(-1);
+  function step(i,dc,dr){
+    const k=i>>1,c=k%cols+dc,r=Math.floor(k/cols)+dr;
+    if(c<0||r<0||c>=cols||r>=rows)return -1;
+    let best=-1,gap=STEP_UP+.001;
+    for(let L=0;L<2;L++){
+      const j=(r*cols+c)*2+L,d=Math.abs(ys[j]-ys[i]);
+      if(d<gap){gap=d;best=j}
+    }
+    if(best<0)return -1;
+    const y=Math.max(ys[i],ys[best]);
+    if(gap>.08&&!(bodyClear(cx(i),y,cz(i))&&bodyClear(cx(best),y,cz(best))))return -1;
+    return best;
+  }
+  for(let i=0;i<size;i++)if(ys[i]===ys[i])for(let d=0;d<4;d++)next[i*8+d]=step(i,...bugDirs[d]);
+  for(let i=0;i<size;i++)if(ys[i]===ys[i])for(let d=4;d<8;d++){
+    const a=d<6?0:1,b=d%2?3:2,p=next[i*8+a],q=next[i*8+b];
+    if(p<0||q<0)continue;
+    const j=next[p*8+b];
+    if(j>=0&&j===next[q*8+a])next[i*8+d]=j;
+  }
+  // Only the largest connected area is used, so a Reblaus can never be locked in.
+  const area=new Int32Array(size);let main=0,most=0,areas=0;
+  for(let s=0;s<size;s++){
+    if(ys[s]!==ys[s]||area[s])continue;
+    const stack=[s];let n=0;area[s]=++areas;
+    while(stack.length){const i=stack.pop();n++;for(let d=0;d<4;d++){const j=next[i*8+d];if(j>=0&&!area[j]){area[j]=areas;stack.push(j)}}}
+    if(n>most){most=n;main=areas}
+  }
+  bugNav={cols,rows,size,ys,next,area,main,x:cx,z:cz,came:new Int32Array(size),cost:new Float32Array(size)};
+}
+function bugNode(x,z,y){
+  const n=bugNav,c0=Math.floor((x-gMinX)/BUG_CELL),r0=Math.floor((z-gMinZ)/BUG_CELL);
+  let best=-1,score=Infinity;
+  for(let rad=0;rad<n.cols;rad++){
+    if((rad-1)*BUG_CELL>score)break;
+    for(let r=r0-rad;r<=r0+rad;r++)for(let c=c0-rad;c<=c0+rad;c+=Math.abs(r-r0)===rad||!rad?1:2*rad){
+      if(c<0||r<0||c>=n.cols||r>=n.rows)continue;
+      for(let L=0;L<2;L++){
+        const i=(r*n.cols+c)*2+L;
+        if(n.area[i]!==n.main)continue;
+        const s=Math.hypot(n.x(i)-x,n.z(i)-z)+3*Math.max(0,Math.abs(n.ys[i]-y)-.3);
+        if(s<score){score=s;best=i}
+      }
+    }
+  }
+  return best;
+}
+// A* with a heap. A diagonal costs as much as two straight steps, exactly like
+// the former grid, so the chase keeps its pace.
+function bugPath(from,to){
+  if(from<0||to<0)return null;
+  const n=bugNav,{came,cost,next,ys}=n,goalC=(to>>1)%n.cols,goalR=Math.floor((to>>1)/n.cols);
+  came.fill(-1);cost.fill(Infinity);
+  const heap=[],keys=[];
+  const guess=i=>.99*(Math.abs((i>>1)%n.cols-goalC)+Math.abs(Math.floor((i>>1)/n.cols)-goalR));
+  function push(i,k){
+    let p=heap.length;heap.push(i);keys.push(k);
+    while(p){const q=p-1>>1;if(keys[q]<=k)break;heap[p]=heap[q];keys[p]=keys[q];p=q}
+    heap[p]=i;keys[p]=k;
+  }
+  function pop(){
+    const top=heap[0],i=heap.pop(),k=keys.pop(),len=heap.length;
+    if(len){let p=0;for(;;){let q=2*p+1;if(q>=len)break;if(q+1<len&&keys[q+1]<keys[q])q++;if(keys[q]>=k)break;heap[p]=heap[q];keys[p]=keys[q];p=q}heap[p]=i;keys[p]=k}
+    return top;
+  }
+  cost[from]=0;push(from,guess(from));
+  while(heap.length){
+    const k=keys[0],i=pop();
+    if(i===to){const path=[];for(let j=to;j>=0;j=came[j])path.push(j);return path.reverse()}
+    if(k>cost[i]+guess(i)+.001)continue;
+    for(let d=0;d<8;d++){
+      const j=next[i*8+d];if(j<0)continue;
+      const g=cost[i]+(d<4?1:1.98)+Math.abs(ys[j]-ys[i]);
+      if(g<cost[j]-1e-4){cost[j]=g;came[j]=i;push(j,g+guess(j))}
+    }
+  }
+  return null;
+}
+// Is there tested ground within biting distance?
+function bugReaches(x,y,z){
+  const i=bugNode(x,z,y);
+  return i>=0&&Math.abs(bugNav.ys[i]-y)<1.5&&Math.hypot(bugNav.x(i)-x,bugNav.z(i)-z)<.8;
+}
+// Letters behind an obstacle are left alone instead of being stared at forever.
+function bugCanEat(letter){
+  const p=letter.group.position;
+  if(letter.bugX!==p.x||letter.bugZ!==p.z){
+    letter.bugX=p.x;letter.bugZ=p.z;letter.bugOk=bugReaches(p.x,p.y,p.z);
+  }
+  return letter.bugOk;
+}
+function placeBug(e){
+  e.node=bugNode(e.root.position.x,e.root.position.z,e.root.position.y);
+  if(e.node<0)return;
+  e.floorY=bugNav.ys[e.node];
+  e.root.position.set(bugNav.x(e.node),e.floorY,bugNav.z(e.node));
+}
+// Always finish the current segment first. This way the body stays on tested
+// ground, even when the target changes halfway.
+function crawl(e,dt,speed){
+  let moving=false,left=dt;
+  while(left>1e-6&&e.node>=0){
+    const p=e.root.position,dx=bugNav.x(e.node)-p.x,dz=bugNav.z(e.node)-p.z,d=Math.hypot(dx,dz);
+    if(d<1e-4){
+      if(!e.path||e.pathI>=e.path.length)break;
+      e.node=e.path[e.pathI++];continue;
+    }
+    const ux=dx/d,uz=dz/d,pace=speed/(Math.abs(ux)+Math.abs(uz)),go=Math.min(d,pace*left);
+    p.x+=ux*go;p.z+=uz*go;left-=go/pace;
+    e.floorY=bugNav.ys[e.node];
+    e.yaw+=angDelta(e.yaw,Math.atan2(ux,uz))*Math.min(1,go/pace*8);
+    moving=true;
+  }
+  return moving;
+}
+
 var STEP_AMP=0.35, STEP_SPEED=3.4, EAT_TIME=4.0;
 function updateEnemies(dt, t){
   // uncollected, not-currently-being-eaten world letters
@@ -7520,30 +7879,14 @@ function updateEnemies(dt, t){
       // target whichever is closer: the player, or the nearest uncollected letter
       var tx2=player.pos.x, tz2=player.pos.z, ty2=player.pos.y-EYE;
       var bestd=Math.hypot(player.pos.x-e.root.position.x, player.pos.z-e.root.position.z);
-      for(var bi=0; bi<act.length; bi++){ var Lb=act[bi];
+      for(var bi=0; bi<act.length; bi++){ var Lb=act[bi]; if(!bugCanEat(Lb)) continue;
         var dd=Math.hypot(Lb.group.position.x-e.root.position.x, Lb.group.position.z-e.root.position.z);
         if(dd<bestd){ bestd=dd; tx2=Lb.group.position.x; tz2=Lb.group.position.z; ty2=Lb.group.position.y; } }
-      var enode = nearestNode(e.root.position.x, e.root.position.z, e.floorY);
-      e.path = astar2(enode, nearestNode(tx2, tz2, ty2)); e.pathI = 1;
+      e.path = bugPath(e.node, bugNode(tx2, tz2, ty2)); e.pathI = 1;
     }
-    var moving=false;
-    if(e.path && e.pathI < e.path.length){
-      var node = e.path[e.pathI];
-      var dx = node.x - e.root.position.x, dz = node.z - e.root.position.z;
-      var d = Math.hypot(dx,dz);
-      if(d < 0.22){ e.pathI++; }
-      else{
-        var spd = REBLAUS_SPD * (e.spdMul||1);   // base 4.0, scaled down for later-joining bugs
-        if(e.slowT>0) spd *= LEAF_SLOW_MUL;    // tangled in tossed leaves
-        var ux=dx/d, uz=dz/d;
-        e.root.position.x += ux*spd*dt;
-        e.root.position.z += uz*spd*dt;
-        e.floorY = node.y;
-        var wantYaw = Math.atan2(ux, uz);
-        e.yaw += angDelta(e.yaw, wantYaw) * Math.min(1, dt*8);
-        moving=true;
-      }
-    }
+    var spd = REBLAUS_SPD * (e.spdMul||1);   // base 4.0, scaled down for later-joining bugs
+    if(e.slowT>0) spd *= LEAF_SLOW_MUL;    // tangled in tossed leaves
+    var moving=crawl(e,dt,spd);
     e.root.position.y += (e.floorY - e.root.position.y) * Math.min(1, dt*7);  // smooth climb up stairs
     e.root.rotation.y = e.yaw;
     // leg gait
@@ -7878,7 +8221,7 @@ listen(document,'mousemove',e=>{
 // The menu starts the prologue. Retries and level changes still call
 // startLevel directly. No enemies, clocks or game input run during reading.
 const intro=$('intro'),introNext=$('intro-next'),introAlt=$('intro-alt');
-let introTimer,introChange,veilTimer;
+let introTimer,introChange,veilTimer,introOpened=0;
 function clearIntro(){
   clearTimeout(introTimer);
   clearTimeout(introChange);
@@ -7892,6 +8235,7 @@ function beginIntro(){
   state='intro';clearKeys();sfx('ui');
   $('menu').hidden=$('tools').hidden=true;
   intro.hidden=false;
+  introOpened=performance.now();
   showPage(1);
 }
 function showPage(n){
@@ -7929,6 +8273,12 @@ function playAfterIntro(){
   startLevel();
   veilTimer=setTimeout(clearIntro,450);
 }
+// A click anywhere outside the buttons skips the intro. The short delay keeps
+// a double click on Play from skipping it by accident.
+intro.onclick=e=>{
+  if(e.target.closest('button')||performance.now()-introOpened<500)return;
+  playAfterIntro();
+};
 introNext.onclick=()=>{
   if(state!=='intro'||intro.classList.contains('changing'))return;
   if(intro.dataset.page==='1')changePage(2);
@@ -8115,6 +8465,7 @@ function boot(){
   buildGrid();
   buildPassability();
   buildNav();
+  buildBugNav();
   $('start').disabled=false;
   $('starttext').textContent=words.play;
   window.ready=true;
