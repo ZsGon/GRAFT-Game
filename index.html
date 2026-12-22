@@ -794,6 +794,8 @@ const seasons=(()=>{
   </div>
   <label for="sensitivity"><span data-de="Mausempfindlichkeit">Mouse sensitivity</span> <output id="sens"></output></label>
   <input type="range" min="25" max="200" step="5" id="sensitivity">
+  <label id="invert-label" data-de="Maus hoch/runter umkehren">Invert mouse up/down</label>
+  <div class="segments" role="group" aria-labelledby="invert-label"><button data-invert="0" type="button" data-de="Aus">Off</button><button data-invert="1" type="button" data-de="An">On</button></div>
   <label id="graphics-label" data-de="Grafik">Graphics</label>
   <div class="segments" role="group" aria-labelledby="graphics-label"><button data-quality="eco" data-de="Sparsam">Eco</button><button data-quality="auto" data-de="Automatisch">Auto</button><button data-quality="high" data-de="Hoch">High</button></div>
   <button class="primary apply" data-close><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#check"/></svg><span data-de="Fertig">Done</span></button>
@@ -1886,6 +1888,7 @@ const rgb=h=>new T.Color(h).convertSRGBToLinear();
 const camera=new T.PerspectiveCamera(BASE_FOV,innerWidth/innerHeight,.045,320);
 scene.fog=new T.FogExp2(0xffd49c,.014);
 scene.background=new T.Color(0xffebc3);
+let invertY=lsGet('graft_invert')==='1';
 let quality=lsGet('graft_quality')||'auto',resolution=1,minScale=1,maxScale=1;
 let avgFrame=.017,frames=0,fastWindows=0;
 function chooseResolution(){
@@ -3852,6 +3855,7 @@ function refreshSettings(){
   document.querySelectorAll('[data-quality]').forEach(b=>b.setAttribute('aria-pressed',String(quality===b.dataset.quality)));
   $('sens').textContent=$('sensitivity').value+(document.documentElement.lang==='de'?' %':'%');
   SENS=.0023*Number($('sensitivity').value)/100;
+  document.querySelectorAll('[data-invert]').forEach(b=>b.setAttribute('aria-pressed',String(invertY===(b.dataset.invert==='1'))));
   for(const [id,flag,on,off,label] of [['audio',AUDIO.isMuted(),'mute','sound',AUDIO.isMuted()?words.unmute:words.mute],['fullscreen',document.fullscreenElement,'shrink','full',document.fullscreenElement?words.exitFullscreen:words.fullscreen]]){
     $(id).innerHTML=icon(flag?on:off);
     $(id).setAttribute('aria-label',label); $(id).title=label;
@@ -3900,6 +3904,9 @@ function wireMenu(){
   });
   document.querySelectorAll('[data-diff]').forEach(b=>b.onclick=()=>{
     DIFF=b.dataset.diff; lsSet('graft_diff',DIFF);refreshSettings();sfx('ui');
+  });
+  document.querySelectorAll('[data-invert]').forEach(b=>b.onclick=()=>{
+    invertY=b.dataset.invert==='1';lsSet('graft_invert',b.dataset.invert);refreshSettings();sfx('ui');
   });
   document.querySelectorAll('[data-quality]').forEach(b=>b.onclick=()=>{
     quality=b.dataset.quality;lsSet('graft_quality',quality);chooseResolution();refreshSettings();sfx('ui');
@@ -3960,7 +3967,7 @@ listen(document,'mousemove',e=>{
   if(state!=='play'||(!locked&&!fallbackLook))return;
   player.yaw-=e.movementX*SENS;
   const limit=Math.PI*.5-.02;
-  player.pitch=Math.max(-limit,Math.min(limit,player.pitch-e.movementY*SENS));
+  player.pitch=Math.max(-limit,Math.min(limit,player.pitch-e.movementY*SENS*(invertY?-1:1)));
 });
 
 // The menu starts the prologue. Retries and level changes still call
@@ -5030,6 +5037,7 @@ const rgb=h=>new T.Color(h).convertSRGBToLinear();
 const camera=new T.PerspectiveCamera(BASE_FOV,innerWidth/innerHeight,.045,320);
 scene.fog=new T.FogExp2(0xffd49c,.014);
 scene.background=new T.Color(0xffebc3);
+let invertY=lsGet('graft_invert')==='1';
 let quality=lsGet('graft_quality')||'auto',resolution=1,minScale=1,maxScale=1;
 let avgFrame=.017,frames=0,fastWindows=0;
 function chooseResolution(){
@@ -7752,6 +7760,7 @@ function refreshSettings(){
   document.querySelectorAll('[data-quality]').forEach(b=>b.setAttribute('aria-pressed',String(quality===b.dataset.quality)));
   $('sens').textContent=$('sensitivity').value+(document.documentElement.lang==='de'?' %':'%');
   SENS=.0023*Number($('sensitivity').value)/100;
+  document.querySelectorAll('[data-invert]').forEach(b=>b.setAttribute('aria-pressed',String(invertY===(b.dataset.invert==='1'))));
   for(const [id,flag,on,off,label] of [['audio',AUDIO.isMuted(),'mute','sound',AUDIO.isMuted()?words.unmute:words.mute],['fullscreen',document.fullscreenElement,'shrink','full',document.fullscreenElement?words.exitFullscreen:words.fullscreen]]){
     $(id).innerHTML=icon(flag?on:off);
     $(id).setAttribute('aria-label',label); $(id).title=label;
@@ -7800,6 +7809,9 @@ function wireMenu(){
   });
   document.querySelectorAll('[data-diff]').forEach(b=>b.onclick=()=>{
     DIFF=b.dataset.diff; lsSet('graft_diff',DIFF);refreshSettings();sfx('ui');
+  });
+  document.querySelectorAll('[data-invert]').forEach(b=>b.onclick=()=>{
+    invertY=b.dataset.invert==='1';lsSet('graft_invert',b.dataset.invert);refreshSettings();sfx('ui');
   });
   document.querySelectorAll('[data-quality]').forEach(b=>b.onclick=()=>{
     quality=b.dataset.quality;lsSet('graft_quality',quality);chooseResolution();refreshSettings();sfx('ui');
@@ -7860,7 +7872,7 @@ listen(document,'mousemove',e=>{
   if(state!=='play'||(!locked&&!fallbackLook))return;
   player.yaw-=e.movementX*SENS;
   const limit=Math.PI*.5-.02;
-  player.pitch=Math.max(-limit,Math.min(limit,player.pitch-e.movementY*SENS));
+  player.pitch=Math.max(-limit,Math.min(limit,player.pitch-e.movementY*SENS*(invertY?-1:1)));
 });
 
 // The menu starts the prologue. Retries and level changes still call
